@@ -274,11 +274,24 @@ struct Config {
       } outputs;
     } encoder;
 
+    // An initializer whose bytes the sessions take from one device buffer (OrtApi::AddInitializer) instead of
+    // each loading its own copy. Entries naming the same file range and data type share that buffer even when
+    // their shapes differ, so a graph can view the bytes with the shape it declares.
+    struct SharedInitializer {
+      std::string name;
+      std::string data_file;
+      std::string offset;
+      std::string length;
+      int data_type{};
+      std::vector<int64_t> shape;
+    };
+
     struct Embedding {
       std::string filename;
       std::optional<SessionOptions> session_options;
       std::optional<RunOptions> run_options;
       bool prefault{true};
+      std::vector<SharedInitializer> shared_initializers;  // Read by the multimodal pipeline, e.g. a table tied to the LM head
 
       struct Inputs {
         std::string input_ids{Defaults::InputIdsName};
@@ -516,13 +529,23 @@ struct Config {
       } decoder_kv;
     } moonshine;
 
-    struct SharedInitializer {
-      std::string name;
-      std::string data_file;
-      std::string offset;
-      std::string length;
+    struct GgufTensorMapping {
+      std::string onnx_name;
+      std::string gguf_name;
+      std::string file;
       int data_type{};
       std::vector<int64_t> shape;
+      bool has_shape{};
+      bool share{};
+      bool has_share{};
+    };
+
+    struct GgufInitializers {
+      std::string config_file;
+      std::vector<std::string> files;
+      std::vector<GgufTensorMapping> tensors;
+      bool share{};
+      bool has_share{};
     };
 
     struct Decoder {
@@ -530,6 +553,7 @@ struct Config {
       SessionOptions session_options;
       std::optional<RunOptions> run_options;
       std::vector<SharedInitializer> shared_initializers;
+      GgufInitializers gguf_initializers;
 
       int prefill_sequence_length{};
 
@@ -739,6 +763,7 @@ struct Config {
       std::optional<RunOptions> run_options;
       // Empty intentionally means the head does not share the main decoder's initializers.
       std::vector<SharedInitializer> shared_initializers;
+      GgufInitializers gguf_initializers;
 
       int num_hidden_layers{1};  // The MTP head has a single decoder layer.
       int num_key_value_heads{};
@@ -853,6 +878,7 @@ struct Config {
       std::optional<SessionOptions> session_options;
       std::optional<RunOptions> run_options;
       std::vector<SharedInitializer> shared_initializers;
+      GgufInitializers gguf_initializers;
 
       int num_hidden_layers{};
       int num_key_value_heads{};
@@ -1058,6 +1084,7 @@ struct VisionProcessingConfig {
 };
 
 VisionProcessingConfig LoadVisionProcessingConfig(const fs::path& path);
+void LoadGgufInitializersConfig(const fs::path& path, Config::Model::GgufInitializers& v);
 
 void SetSearchNumber(Config::Search& search, std::string_view name, double value);
 void SetSearchBool(Config::Search& search, std::string_view name, bool value);
@@ -1074,6 +1101,7 @@ void InheritSessionOptionsFromParent(const Config::SessionOptions& parent, Confi
 void ClearProviders(Config& config);
 void SetProviderOption(Config& config, std::string_view provider_name, std::string_view option_name, std::string_view option_value);
 void OverlayConfig(Config& config, std::string_view json);
+void ValidateConfigPath(const std::string& path, std::string_view context = {});
 struct RuntimeProfileDeviceFacts {
   uint64_t total_device_memory_bytes{};
   std::optional<bool> is_integrated;

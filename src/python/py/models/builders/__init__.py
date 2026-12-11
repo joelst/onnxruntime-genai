@@ -7,6 +7,7 @@
 # Portions of this file consist of AI generated content.
 # -------------------------------------------------------------------------
 from .bailing import BailingMoeV3Model
+from .bailing_vl import BailingVLModel
 from .base import Model
 from .chatglm import ChatGLMModel
 from .ernie import ErnieModel
@@ -17,6 +18,8 @@ from .hunyuan import HunyuanDenseV1Model
 from .internlm import InternLM2Model
 from .lfm2 import LFM2AudioModel, LFM2Model, LFM2MoEModel, LFM3Model
 from .lfm2_vl import LFM2VLModel
+from .lfm3_audio import LFM3AudioModel
+from .lfm3_vl import LFM3VLModel
 from .llama import LlamaModel
 from .mistral import Mistral3TextModel, MistralModel
 from .mtp import MTPModel
@@ -59,6 +62,7 @@ from .whisper import WhisperModel
 
 __all__ = [
     "BailingMoeV3Model",
+    "BailingVLModel",
     "ChatGLMModel",
     "ErnieModel",
     "GPTOSSModel",
@@ -75,7 +79,9 @@ __all__ = [
     "LFM2MoEModel",
     "LFM2Model",
     "LFM2VLModel",
+    "LFM3AudioModel",
     "LFM3Model",
+    "LFM3VLModel",
     "LlamaModel",
     "MTPModel",
     "Mistral3TextModel",

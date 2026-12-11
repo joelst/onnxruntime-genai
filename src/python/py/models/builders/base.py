@@ -354,6 +354,7 @@ class Model:
             "create_caches": True,                           # Create cos/sin caches for rotary embeddings
             "save_caches": True,                             # Auto-save cos/sin caches for rotary embeddings after creation
             "cache_length": self.context_length,             # Cache length to use when creating cos/sin caches for rotary embeddings
+            "position_start": 0,  # First signed coordinate represented by the rotary cache
             "theta": rope_theta,                             # Base value if calculating cos/sin caches from scratch
             "partial_rotary_factor": partial_rotary_factor,  # Factor for partial rotary embeddings
             "interleaved": 0,                                # Interleave the rotary embeddings (e.g. [0, 0, 0, 1, 1, 1] to [0, 1, 0, 1, 0, 1], RotaryEmbedding kernel expects a default value of 0)
@@ -1606,12 +1607,17 @@ class Model:
 
         Configs such as Mistral and Phi-3 only carry `sliding_window`, which Hugging Face
         applies to every layer. `use_sliding_window=False` (Qwen) or a missing/non-positive window
-        means full attention.
+        means full attention. So does a window that is at least the context length (for example
+        Phi-4-mini's 262144 with a 131072 context): it never masks anything, and the windowed KV
+        cache on CUDA would require a cache at least that large.
         """
         sliding_window = getattr(config, "sliding_window", None)
-        if getattr(config, "use_sliding_window", True) and isinstance(sliding_window, int) and sliding_window > 0:
-            return "sliding_attention"
-        return "full_attention"
+        if not (getattr(config, "use_sliding_window", True) and isinstance(sliding_window, int) and sliding_window > 0):
+            return "full_attention"
+        context_length = getattr(self, "context_length", None)
+        if isinstance(context_length, int) and sliding_window >= context_length:
+            return "full_attention"
+        return "sliding_attention"
 
     def is_local(self, layer_id):
         """Return whether Hugging Face marks this layer as sliding-window attention."""
@@ -2174,8 +2180,8 @@ class Model:
         self.node_names = set()
 
     @classmethod
-    def save_onnx_model(cls, model, path, callback=None):
-        """Save weights and supported tensor attributes to one private data file."""
+    def save_onnx_model(cls, model, path, callback=None, *, inline_small_initializers=False):
+        """Save private weight data, optionally keeping tiny imported shape initializers inline."""
         path = os.fspath(path)
         data_name = os.path.basename(path) + ".data"
         staged_data_name = data_name + ".saving"
@@ -2185,7 +2191,12 @@ class Model:
         for function in model.functions.values():
             graphs.extend([function.graph, *function.graph.subgraphs()])
         initializers = [
-            value for graph in graphs for value in graph.initializers.values() if value.const_value is not None
+            value for graph in graphs for value in graph.initializers.values()
+            if value.const_value is not None and (not inline_small_initializers or value.const_value.nbytes > 256)
+        ]
+        inline_initializers = [
+            (value, value.const_value) for graph in graphs for value in graph.initializers.values()
+            if inline_small_initializers and isinstance(value.const_value, ir.ExternalTensor) and value.const_value.nbytes <= 256
         ]
         attributes = [
             (node, attribute)
@@ -2219,6 +2230,11 @@ class Model:
         backups = []
         installed = []
         try:
+            for value, tensor in inline_initializers:
+                value.const_value = ir.Tensor(
+                    tensor.numpy(), dtype=tensor.dtype, name=tensor.name,
+                    doc_string=tensor.doc_string, metadata_props=tensor.metadata_props,
+                )
             for node, attribute in constant_attributes:
                 tensor = attribute.as_tensor()
                 node.attributes[attribute.name] = ir.AttrTensor(
@@ -2269,6 +2285,8 @@ class Model:
             for destination in backups:
                 os.remove(destination + ".bak")
         finally:
+            for value, tensor in inline_initializers:
+                value.const_value = tensor
             for value, tensor in zip(initializers, original_tensors, strict=True):
                 value.const_value = tensor
             for node, attribute in [*attributes, *constant_attributes]:
@@ -2400,7 +2418,12 @@ class Model:
 
         # Save any constants as nodes
         for input_name in inputs:
-            if input_name.startswith("/model/constants") and input_name not in self.node_names:
+            if not input_name.startswith("/model/constants"):
+                continue
+            value = self.values.get(input_name)
+            if value is None or (
+                value.producer() is None and value.const_value is None and not value.is_graph_input()
+            ):
                 self.make_constant(input_name)
 
         # Resolve values from names
@@ -2441,11 +2464,18 @@ class Model:
         del self.values[name]
         return output_name
 
-    def make_value(self, name, dtype: ir.DataType | int | None = None, shape: Sequence[int | str] | ir.Shape | None = None) -> ir.Value:
+    def make_value(
+        self,
+        name,
+        dtype: ir.DataType | int | None = None,
+        shape: Sequence[int | str] | ir.Shape | None = None,
+        *,
+        value_type: ir.TypeProtocol | None = None,
+    ) -> ir.Value:
         """Obtain or create an IR value by value name.
 
         If the value does not exist a new one is created.
-        If dtype or shape is provided, it will be set on the value.
+        A complete value_type is copied before applying optional dtype or shape overrides.
 
         Args:
             name: The name of the value.
@@ -2455,6 +2485,8 @@ class Model:
             # None value
             return ir.Value(name="")
         value = self.values.setdefault(name, ir.Value(name=name))
+        if value_type is not None:
+            value.type = copy.deepcopy(value_type)
         if dtype is not None:
             value.dtype = ir.DataType(dtype)
         if shape is not None:
@@ -3588,7 +3620,8 @@ class Model:
             weight_name = "model.embed_tokens.weight_Q8"
             scales_name = "model.embed_tokens.weight_scales"
             self.make_initializer(quantized_weight, weight_name)
-            self.make_initializer(scales, scales_name, to=self.io_dtype)
+            lookup_dtype = ir.DataType.FLOAT if self.io_dtype == ir.DataType.BFLOAT16 else self.io_dtype
+            self.make_initializer(scales, scales_name, to=lookup_dtype)
 
             gather_name = f"{basename}/GatherBlockQuantized"
             gather_output = f"{gather_name}/output_0"
@@ -3608,6 +3641,11 @@ class Model:
                 gather_axis=0,
                 quantize_axis=1,
             )
+            if lookup_dtype != self.io_dtype:
+                self.make_value(gather_output, lookup_dtype, shape=self.make_hidden_state_shape())
+                cast_name = f"{gather_name}/Cast"
+                self.make_cast(cast_name, gather_output, self.io_dtype, shape=self.make_hidden_state_shape())
+                gather_output = f"{cast_name}/output_0"
 
         else:
             weight = "model.embed_tokens.weight"
@@ -3930,9 +3968,8 @@ class Model:
             inv_freq = self.make_inv_freq_rescaled(inv_freq)
 
         position_scale = self.rope_attrs["position_scale"] if self.context_length == self.original_context_length else 1
-        t = (torch.arange(self.rope_attrs["cache_length"], dtype=self.rope_attrs["t_dtype"]) * position_scale).type_as(
-            inv_freq
-        )
+        t = torch.arange(self.rope_attrs["cache_length"], dtype=self.rope_attrs["t_dtype"])
+        t = ((t + self.rope_attrs.get("position_start", 0)) * position_scale).type_as(inv_freq)
 
         freqs = torch.outer(t, inv_freq)
         emb = torch.cat((freqs, freqs), dim=-1)
@@ -5992,7 +6029,7 @@ class Model:
             names[f"{key}_bias"] = f"{prefix}.bias"
         return names
 
-    def make_interleaved_swiglu_moe_preprocessing(self, layer_id, moe):
+    def make_interleaved_swiglu_moe_preprocessing(self, layer_id, moe, intermediate_size):
         """Emit the expert initializers for a bias-free SwiGLU MoE layer with fused gate/up experts.
 
         Hugging Face stores ``[gate | up]`` concatenated along the output axis of ``gate_up_proj``
@@ -6014,9 +6051,7 @@ class Model:
 
         names = self.make_moe_expert_names(layer_id)
         num_experts = self.moe_attrs["num_experts"]
-        self.make_initializer(
-            torch.zeros(num_experts, 2 * self.moe_intermediate_size), names["gate_up_bias"], to=self.io_dtype
-        )
+        self.make_initializer(torch.zeros(num_experts, 2 * intermediate_size), names["gate_up_bias"], to=self.io_dtype)
         self.make_initializer(torch.zeros(num_experts, self.hidden_size), names["down_bias"], to=self.io_dtype)
 
     def make_moe_expert_initializers(self, layer_id, experts, gate_up_weight=None, down_weight=None):
@@ -6129,9 +6164,10 @@ class Model:
         ]
         output = f"{name}/output_0"
 
-        extra_kwargs = (
-            {"swiglu_limit": self.moe_attrs["swiglu_limit"]} if self.moe_attrs["swiglu_limit"] is not None else {}
-        )
+        limit = kwargs.get("swiglu_limit", self.moe_attrs["swiglu_limit"])
+        extra_kwargs = {"swiglu_limit": limit} if limit is not None else {}
+        if "swiglu_limit_after_activation" in kwargs:
+            extra_kwargs["swiglu_limit_after_activation"] = kwargs["swiglu_limit_after_activation"]
         self.make_node(
             "MoE",
             inputs=inputs,
@@ -6239,9 +6275,10 @@ class Model:
 
         output = f"{name}/output_0"
 
-        extra_kwargs = (
-            {"swiglu_limit": self.moe_attrs["swiglu_limit"]} if self.moe_attrs["swiglu_limit"] is not None else {}
-        )
+        limit = kwargs.get("swiglu_limit", self.moe_attrs["swiglu_limit"])
+        extra_kwargs = {"swiglu_limit": limit} if limit is not None else {}
+        if "swiglu_limit_after_activation" in kwargs:
+            extra_kwargs["swiglu_limit_after_activation"] = kwargs["swiglu_limit_after_activation"]
 
         # Only include block_size attribute if it was set
         if "block_size" in self.moe_attrs:

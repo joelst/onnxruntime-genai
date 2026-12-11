@@ -30,6 +30,7 @@ from builder_config import (
 )
 from builders import (
     BailingMoeV3Model,
+    BailingVLModel,
     ChatGLMModel,
     ErnieModel,
     Gemma2Model,
@@ -46,7 +47,9 @@ from builders import (
     LFM2Model,
     LFM2MoEModel,
     LFM2VLModel,
+    LFM3AudioModel,
     LFM3Model,
+    LFM3VLModel,
     LlamaModel,
     Mistral3TextModel,
     MistralModel,
@@ -137,8 +140,10 @@ def get_hf_details(model_name, input_path, cache_dir, extra_options):
     try:
         config = AutoConfig.from_pretrained(hf_name, token=hf_token, trust_remote_code=hf_remote, **extra_kwargs)
     except ValueError:
-        # LFM2-Audio checkpoints have no model_type; their LFM2 decoder config is nested.
-        config = LFM2AudioModel.load_config(hf_name, token=hf_token, **extra_kwargs)
+        # These composite configurations do not require remote modeling code.
+        config = BailingVLModel.load_config(hf_name, token=hf_token, **extra_kwargs)
+        if config is None:
+            config = LFM2AudioModel.load_config(hf_name, token=hf_token, **extra_kwargs)
         if config is None:
             raise
     tokenizer_name = model_specific_hf.get("tokenizer", hf_name)
@@ -429,11 +434,11 @@ def check_extra_options(
 
     if extra_options.get("use_paged_attention", False) and extra_options.get("exclude_embeds", False):
         if not (
-            getattr(config, "model_type", None) in {"qwen3_5", "qwen3_5_moe", "qwen4_exp"}
+            getattr(config, "model_type", None) in {"bailing_moe_v3_vl", "qwen3_5", "qwen3_5_moe", "qwen4_exp"}
             and getattr(config, "vision_config", None) is not None
             and not extra_options.get("text_only", False)
         ):
-            raise ValueError("use_paged_attention with exclude_embeds requires a complete Qwen vision composite.")
+            raise ValueError("use_paged_attention with exclude_embeds requires a complete supported vision composite.")
 
     if (
         execution_provider == "webgpu"
@@ -453,14 +458,18 @@ def check_extra_options(
 
     quantization_config = getattr(config, "quantization_config", {})
     if quantization_config.get("quant_method") == "fp8":
-        if getattr(config, "model_type", None) not in {"qwen4_exp", "qwen4_exp_text", "bailing_hybrid"}:
+        if getattr(config, "model_type", None) not in {
+            "qwen4_exp",
+            "qwen4_exp_text",
+            "bailing_hybrid",
+            "bailing_moe_v3_vl",
+        }:
             raise ValueError("Native FP8 checkpoint export is currently supported only for Qwen3.8 and BailingMoeV3.")
         if execution_provider not in {"cuda", "webgpu"}:
             raise ValueError("Native Qwen3.8/BailingMoeV3 FP8 checkpoint export requires the CUDA or WebGPU EP.")
-    if (
-        quantization_config.get("quant_method") in {"modelopt", "compressed-tensors"}
-        and getattr(config, "model_type", None) != "bailing_hybrid"
-    ):
+    if quantization_config.get("quant_method") in {"modelopt", "compressed-tensors"} and getattr(
+        config, "model_type", None
+    ) not in {"bailing_hybrid", "bailing_moe_v3_vl"}:
         if execution_provider != "cuda":
             raise ValueError("ModelOpt FP8/NVFP4 checkpoints are only supported on the CUDA EP.")
         if extra_options.get("moe_quant_type", "nvfp4") != "nvfp4":
@@ -741,6 +750,8 @@ def create_model(
     if config.architectures[0] == "BailingMoeV3ForCausalLM":
         onnx_model = BailingMoeV3Model(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
         onnx_model.model_type = "bailing_hybrid"
+    elif config.architectures[0] == "BailingMoeV3VLForConditionalGeneration":
+        onnx_model = BailingVLModel(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
     elif config.architectures[0] == "ChatGLMForConditionalGeneration" or config.architectures[0] == "ChatGLMModel":
         # Quantized ChatGLM model has ChatGLMForConditionalGeneration as architecture whereas HF model as the latter
         config.bos_token_id = 1
@@ -805,10 +816,16 @@ def create_model(
         onnx_model.model_type = "lfm2_audio" if onnx_model.exclude_embeds else "lfm2_audio_text"
     elif config.architectures[0] == "Lfm3ForCausalLM":
         onnx_model = LFM3Model(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
+    elif config.architectures[0] == "Lfm3VlForConditionalGeneration" and extra_options.get("exclude_embeds", False):
+        # The decoder, embedding and vision models of the lfm3_vl pipeline
+        onnx_model = LFM3VLModel(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
+    elif config.architectures[0] == "Lfm3AudioForConditionalGeneration" and extra_options.get("exclude_embeds", False):
+        # The decoder, embedding and speech models of the lfm3_audio pipeline
+        onnx_model = LFM3AudioModel(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
     elif config.architectures[0] in LFM3Model.MULTIMODAL:
         onnx_model = LFM3Model(config, io_dtype, onnx_dtype, execution_provider, cache_dir, extra_options)
-        # With the embedding layer excluded the decoder is one stage of the lfm3_vl / lfm3_audio /
-        # lfm3_omni pipeline (which the runtime does not have yet); otherwise a plain LFM3 text model.
+        # With the embedding layer excluded the decoder is one stage of the lfm3_omni pipeline
+        # (which the runtime does not have yet); otherwise a plain LFM3 text model.
         _, pipeline = LFM3Model.MULTIMODAL[config.architectures[0]]
         onnx_model.model_type = pipeline if onnx_model.exclude_embeds else "lfm3"
     elif config.architectures[0] == "LlamaForCausalLM":
@@ -1086,8 +1103,11 @@ def get_args():
                 exclude_embeds = Remove embedding layer from your ONNX model.
                     Use this option when you want to remove the embedding layer from within your ONNX model.
                     Instead of `input_ids`, you will have `inputs_embeds` as the input to your ONNX model.
-                    For LFM2-VL models (Lfm2VlForConditionalGeneration), the builder also writes the embedding model
-                    (embeddings.onnx), the vision model (vision.onnx) and processor_config.json.
+                    For LFM2-VL models (Lfm2VlForConditionalGeneration) and LFM3-VL models
+                    (Lfm3VlForConditionalGeneration, which need hf_remote=true), the builder also writes the embedding
+                    model (embeddings.onnx), the vision model (vision.onnx) and processor_config.json.
+                    For LFM3-Audio models (Lfm3AudioForConditionalGeneration, which need hf_remote=true), the builder
+                    also writes the embedding model (embeddings.onnx) and the speech encoder (audio_encoder.onnx).
                 exclude_lm_head = Remove language modeling head from your ONNX model.
                     Use this option when you want to remove the language modeling head from within your ONNX model.
                     Instead of `logits`, you will have `hidden_states` as the output to your ONNX model.

@@ -248,8 +248,10 @@ struct StateUpdateReplayDesc {
 // Version 19: Config::Model::Qwen38Graph gained max_batch_size, which changed the layouts of Config::Model and Config.
 // Version 20: Config gained memory budget/headroom settings; DeviceInterface gained sampler startup-byte sizing.
 // Version 21: Config::Engine::DynamicBatching gained host/device media budgets, changing Config's layout.
-// Version 22: DeviceInterface gained ApplyWhisperTimestampRules; Config gained Whisper timestamp settings.
-inline constexpr uint32_t kDeviceInterfaceVersion = 22;
+// Version 22: Config's decoder/drafter layouts gained GGUF initializer mappings.
+// Version 23: Config::Model::Embedding gained shared_initializers, changing the layouts of Config::Model and Config.
+// Version 24: DeviceInterface gained ApplyWhisperTimestampRules; Config gained Whisper timestamp settings.
+inline constexpr uint32_t kDeviceInterfaceVersion = 24;
 
 struct DeviceInterface {
   virtual ~DeviceInterface() {}
